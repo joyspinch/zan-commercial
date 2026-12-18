@@ -4,10 +4,11 @@ version = "1.0.0"
 description = "[experimental] Commercial licensing client module for Zan"
 author = "Zan Team"
 license = "MIT"
+capabilities = ["Clipboard", "File", "Native", "Net", "Process", "Registry"]
 
 [dependencies]
-Zan.Desktop = "^1.0.0"
-Zan.IO = "^1.0.0"
-Zan.Json = "^1.0.0"
-Zan.Net = "^1.0.0"
-Zan.Security = "^1.0.0"
+Zan.Desktop = { version = "^1.0.0", source = "github:joyspinch/zan-desktop#main" }
+Zan.IO = { version = "^1.0.0", source = "github:joyspinch/zan-io#main" }
+Zan.Json = { version = "^1.0.0", source = "github:joyspinch/zan-json#main" }
+Zan.Net = { version = "^1.0.0", source = "github:joyspinch/zan-net#main" }
+Zan.Security = { version = "^1.0.0", source = "github:joyspinch/zan-security#main" }
