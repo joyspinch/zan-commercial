@@ -1,9 +1,13 @@
-# Zan.Zan.Commercial - 商业软件授权与授权分发客户端 SDK
+# Zan.Commercial - 商业软件授权与授权分发客户端 SDK
 
-> **成熟度：实验性** —— 尚无 conformance 测试锁与仓库内真实消费方；接口
-> 可能调整，生产采用前请自行评估并补对拍。
+> 本包采用 [MIT 许可证](LICENSE)，可用于商业和非商业项目。接口仍处于实验阶段。
 
-`Zan.Zan.Commercial` 是 Zan 语言官方商业软件授权客户端模块，为桌面客户端、商业工具及 C 端成品软件提供开箱即用的软件授权接入能力。
+```powershell
+zan-pm add Zan.Commercial "^1.0.0" --source "github:joyspinch/zan-commercial#main"
+zan-pm install --registry github:joyspinch
+```
+
+`Zan.Commercial` 是 Zan 语言官方商业软件授权客户端模块，为桌面客户端、商业工具及 C 端成品软件提供开箱即用的软件授权接入能力。
 
 本模块与官方授权服务端模板（`templates/server/server-licensing`）天然配对，仅需数行代码即可完成商业软件的授权校验、激活与心跳保活。
 
