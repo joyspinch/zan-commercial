@@ -1,0 +1,7 @@
+{
+  "commercial_industrial_hardening": {
+    "arc": true,
+    "out": "tests/conformance/commercial_industrial_hardening.out",
+    "src": "tests/conformance/commercial_industrial_hardening.zan"
+  }
+}
