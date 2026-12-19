@@ -4,7 +4,7 @@ version = "1.0.0"
 description = "[experimental] Commercial licensing client module for Zan"
 author = "Zan Team"
 license = "MIT"
-capabilities = ["Clipboard", "File", "Native", "Net", "Process", "Registry"]
+capabilities = ["File", "Native", "Net"]
 
 [dependencies]
 Zan.Desktop = { version = "^1.0.0", source = "github:joyspinch/zan-desktop#main" }
