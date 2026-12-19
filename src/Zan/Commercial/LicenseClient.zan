@@ -195,7 +195,7 @@ public class LicenseClient {
     // 稳定哈希，拿不到原始主机信息；重装系统/换用户名才会变。
     public string DeviceFp() {
         string raw = KnownFolders.UserName() + "@"
-            + SystemInfo.ComputerName();
+            + KnownFolders.ComputerName();
         return Hex.Encode(Sha256.Hash(raw, raw.Length), 32).Substring(0, 16);
     }
 
