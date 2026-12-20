@@ -229,14 +229,19 @@ public class LicenseClient {
 
     public string StatePath() { return this.StateDir() + "/license.json"; }
 
+    private const long MaxStateFileBytes = 1048576L;
+
     // 载入持久状态；文件缺失/损坏返回空状态（调用方读 .ok 判断）。
     public void EnsureLoaded() {
         if (this.state != null) { return; }
         this.state = new LicenseState();
         try {
-            if (File.Exists(this.StatePath())) {
+            string statePath = this.StatePath();
+            if (File.Exists(statePath)) {
+                long sz = File.GetSize64(statePath);
+                if (sz < 0L || sz > LicenseClient.MaxStateFileBytes) { return; }
                 JsonValue o = JsonValue.ParseLenient(
-                    File.ReadAllText(this.StatePath()));
+                    File.ReadAllText(statePath));
                 if (o != null && o.IsObject()) {
                     this.state.mode = o.Str("mode", "");
                     this.state.product = o.Str("product", "");
