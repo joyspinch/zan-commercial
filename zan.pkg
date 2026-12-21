@@ -3,7 +3,7 @@ namespace_root = "Zan.Commercial"
 version = "1.0.0"
 description = "[experimental] Commercial licensing client module for Zan"
 author = "Zan Team"
-license = "MIT"
+license = "LicenseRef-Zan-MIT-Custom"
 capabilities = ["File", "Net"]
 
 [dependencies]
