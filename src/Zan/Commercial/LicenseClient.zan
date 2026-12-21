@@ -108,13 +108,8 @@ public class LicenseClient {
             modulusHex.Length / 2, dBuf, privateExponentHex.Length / 2);
         if (sig == null) { return ""; }
         string sigHex = Hex.Encode(sig, modulusHex.Length / 2);
-        JsonValue o = JsonValue.NewObject();
-        o.PutStr("product", product);
-        o.PutStr("device_fp", deviceFp);
-        o.PutStr("subject", subject);
-        o.Put("expires_at", JsonValue.NewNum(Convert.ToString(expiresAt)));
-        o.PutStr("sig", sigHex);
-        return o.ToJson();
+        return Json.Obj("product", product, "device_fp", deviceFp,
+            "subject", subject, "expires_at", expiresAt, "sig", sigHex);
     }
 
     // 状态认证密钥：由本机指纹派生（换机/换用户即换钥匙，跨机拷贝
@@ -277,19 +272,12 @@ public class LicenseClient {
             this.state.mac = mac;
             Directory.CreateDirectoryRecursive(this.StateDir());
             JsonValue o = JsonValue.NewObject();
-            o.Put("mode", JsonValue.NewStr(this.state.mode));
-            o.Put("product", JsonValue.NewStr(this.state.product));
-            o.Put("subject", JsonValue.NewStr(this.state.subject));
-            o.Put("device_fp", JsonValue.NewStr(this.state.deviceFp));
-            o.Put("session", JsonValue.NewStr(this.state.sessionToken));
-            o.Put("expires_at", JsonValue.NewInt(this.state.expiresAt));
-            o.Put("grace_seconds", JsonValue.NewInt(this.state.graceSeconds));
-            o.Put("last_seen", JsonValue.NewInt(this.state.lastHeartbeat));
-            o.Put("salt", JsonValue.NewStr(this.state.salt));
-            o.Put("auth", JsonValue.NewStr(mac));
-            if (this.state.certSig.Length > 0) {
-                o.Put("sig", JsonValue.NewStr(this.state.certSig));
-            }
+            o["mode"] = this.state.mode; o["product"] = this.state.product;
+            o["subject"] = this.state.subject; o["device_fp"] = this.state.deviceFp;
+            o["session"] = this.state.sessionToken; o["expires_at"] = this.state.expiresAt;
+            o["grace_seconds"] = this.state.graceSeconds; o["last_seen"] = this.state.lastHeartbeat;
+            o["salt"] = this.state.salt; o["auth"] = mac;
+            if (this.state.certSig.Length > 0) { o["sig"] = this.state.certSig; }
             File.WriteAllText(this.StatePath(), o.ToJson());
             return true;
         } catch (Exception ex) {
@@ -425,12 +413,8 @@ public class LicenseClient {
     public async LicenseCheckResult Heartbeat(bool quiet) {
         this.EnsureLoaded();
         try {
-            JsonValue req = JsonValue.NewObject();
-            req.Put("product", JsonValue.NewStr(this.product));
-            req.Put("device_fp", JsonValue.NewStr(this.DeviceFp()));
-            req.Put("session", JsonValue.NewStr(this.state.sessionToken));
             string body = await this.PostJson("/api/license/heartbeat",
-                req.ToJson());
+                Json.Obj("product", this.product, "device_fp", this.DeviceFp(), "session", this.state.sessionToken));
             if (body.Length == 0) {
                 return LicenseCheckResult.Fail("network_fail",
                     quiet ? "" : "授权服务端不可达");
@@ -471,12 +455,8 @@ public class LicenseClient {
 
     public async LicenseCheckResult PostActivate(string code, string unused) {
         try {
-            JsonValue req = JsonValue.NewObject();
-            req.Put("product", JsonValue.NewStr(this.product));
-            req.Put("code", JsonValue.NewStr(code));
-            req.Put("device_fp", JsonValue.NewStr(this.DeviceFp()));
             string body = await this.PostJson("/api/license/activate",
-                req.ToJson());
+                Json.Obj("product", this.product, "code", code, "device_fp", this.DeviceFp()));
             if (body.Length == 0) {
                 return LicenseCheckResult.Fail("network_fail",
                     "无法连接授权服务端");
@@ -512,13 +492,8 @@ public class LicenseClient {
 
     public async LicenseCheckResult PostLogin(string account, string password) {
         try {
-            JsonValue req = JsonValue.NewObject();
-            req.Put("product", JsonValue.NewStr(this.product));
-            req.Put("account", JsonValue.NewStr(account));
-            req.Put("password", JsonValue.NewStr(password));
-            req.Put("device_fp", JsonValue.NewStr(this.DeviceFp()));
             string body = await this.PostJson("/api/license/login",
-                req.ToJson());
+                Json.Obj("product", this.product, "account", account, "password", password, "device_fp", this.DeviceFp()));
             if (body.Length == 0) {
                 return LicenseCheckResult.Fail("network_fail",
                     "无法连接授权服务端");
@@ -595,12 +570,9 @@ public class LicenseClient {
         LicenseCheckResult r = new LicenseCheckResult();
         r.ok = true;
         if (this.state.sessionToken.Length > 0) {
-            JsonValue req = JsonValue.NewObject();
-            req.Put("product", JsonValue.NewStr(this.product));
-            req.Put("session", JsonValue.NewStr(this.state.sessionToken));
             try {
                 string body = await this.PostJson("/api/license/logout",
-                    req.ToJson());
+                    Json.Obj("product", this.product, "session", this.state.sessionToken));
                 if (body.Length == 0) { r.ok = false; r.reason = "network_fail"; }
             } catch (Exception ex) {
                 r.ok = false;
