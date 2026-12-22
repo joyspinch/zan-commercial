@@ -1,0 +1,143 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using Zan.Commercial;
+
+class CommercialLegalComplianceTest {
+    static void Check(string label, bool ok) {
+        if (!ok) {
+            throw new Exception("legal compliance failed: " + label);
+        }
+    }
+
+    static void WriteBundleFixture(string dir, string eulaExtra) {
+        Directory.CreateDirectoryRecursive(dir);
+        File.WriteAllText(Path.Combine(dir, "LICENSE"),
+            "Zan Test Product — Software License Agreement\nCopyright (c) 2026 Zan Software. All Rights Reserved.\nProprietary commercial software license terms apply.\n");
+        File.WriteAllText(Path.Combine(dir, "EULA.md"),
+            "# Zan Test Product 最终用户许可协议（EULA）\n本协议约束本软件的商业授权许可与离线激活使用规范。" + eulaExtra + "\n");
+        File.WriteAllText(Path.Combine(dir, "PRIVACY.md"),
+            "# Zan Test Product 隐私与数据处理政策（Privacy Policy）\n默认关闭崩溃遥测上报，所有诊断数据经本地 PII 脱敏且凭证密封于系统钥匙串。\n");
+        File.WriteAllText(Path.Combine(dir, "THIRD_PARTY_NOTICES.md"),
+            "# Third-Party Notices\n1. Zan Language Standard Library & SDK Packages — MIT License\n2. Tabler Icons — MIT License\nNo GPL or AGPL code is linked.\n");
+    }
+
+    static void Main() {
+        string baseTmp = Path.Combine("/tmp", "zan_legal_p23_" + Convert.ToString(DateTime.GetCurrentUnixMilliseconds()));
+        string stateDir = Path.Combine(baseTmp, "state");
+        string bundleDir = Path.Combine(baseTmp, "bundle");
+        WriteBundleFixture(bundleDir, "");
+
+        try {
+            LegalCompliance lc = new LegalCompliance()
+                .Configure("zan", "zantest")
+                .WithStateDir(stateDir)
+                .WithBundleDir(bundleDir);
+
+            // 1. 随包四件套合规文档完整性校验（缺失 / 占位符 / 正常）。
+            string report = "";
+            Check("valid 4-doc bundle passes", lc.ValidateBundledDocs(out report) && report == "ok");
+
+            File.WriteAllText(Path.Combine(bundleDir, "EULA.md"),
+                "# Zan Test Product EULA\nTODO: fill legal clause before shipping to production customers.\n");
+            Check("placeholder token rejected", !lc.ValidateBundledDocs(out report)
+                && report == "unresolved_placeholder:EULA.md");
+            WriteBundleFixture(bundleDir, "");
+            Check("restored bundle passes again", lc.ValidateBundledDocs(out report));
+
+            // 2. 初始状态：未同意 EULA，且遥测严格默认关闭（privacy-by-default）。
+            Check("initial state requires consent", lc.NeedsConsent("2026.12", "2026.12"));
+            Check("telemetry strictly disabled before consent", !lc.IsTelemetryAllowed("2026.12", "2026.12"));
+
+            // 3. 记录同意（默认不勾选遥测）-> 落盘 HMAC 校验通过 -> 跨实例重载保持有效。
+            Check("record consent succeeds", lc.RecordConsent("2026.12", "2026.12", false));
+            Check("consent satisfied for matching versions", !lc.NeedsConsent("2026.12", "2026.12"));
+            Check("telemetry remains off when user did not opt in", !lc.IsTelemetryAllowed("2026.12", "2026.12"));
+
+            LegalCompliance reloaded = new LegalCompliance()
+                .Configure("zan", "zantest")
+                .WithStateDir(stateDir)
+                .WithBundleDir(bundleDir);
+            Check("reloaded instance verifies HMAC and keeps consent", !reloaded.NeedsConsent("2026.12", "2026.12"));
+            LegalConsentState snap = reloaded.CurrentConsent();
+            Check("persisted SHA-256 digests populated",
+                snap.accepted && !snap.telemetryOptIn
+                && snap.eulaSha256.Length == 64 && snap.privacySha256.Length == 64);
+
+            // 4. 升级协议版本号或更新 EULA.md 正文哈希 -> 自动失效要求重新确认。
+            Check("upgraded EULA version requires re-consent", reloaded.NeedsConsent("2027.01", "2026.12"));
+            WriteBundleFixture(bundleDir, "\n新增企业席位离线审计补充条款。");
+            Check("modified EULA content SHA-256 triggers re-consent", reloaded.NeedsConsent("2026.12", "2026.12"));
+            Check("re-consent on updated EULA with explicit telemetry opt-in",
+                reloaded.RecordConsent("2026.12-r2", "2026.12", true)
+                && !reloaded.NeedsConsent("2026.12-r2", "2026.12")
+                && reloaded.IsTelemetryAllowed("2026.12-r2", "2026.12"));
+
+            // 5. 磁盘篡改 consent.json（伪造 telemetry_opt_in / auth）-> HMAC 鉴权拒绝（fail-closed）。
+            string consentPath = reloaded.ConsentPath();
+            string rawJson = File.ReadAllText(consentPath);
+            File.WriteAllText(consentPath, rawJson.Replace("\"eula_version\":\"2026.12-r2\"", "\"eula_version\":\"9999.99\""));
+            LegalCompliance tampered = new LegalCompliance()
+                .Configure("zan", "zantest")
+                .WithStateDir(stateDir)
+                .WithBundleDir(bundleDir);
+            Check("tampered consent.json rejected fail-closed",
+                tampered.NeedsConsent("2026.12-r2", "2026.12")
+                && !tampered.IsTelemetryAllowed("2026.12-r2", "2026.12"));
+
+            // 6. POSIX 符号链接攻击拦截：consent.json 若指向外部文件符号链接，拒绝读取与覆写。
+            #if !WINDOWS
+            tampered.RevokeConsent();
+            string victim = Path.Combine(baseTmp, "victim.txt");
+            File.WriteAllText(victim, "KEEP_INTACT");
+            List<string> lnArgs = new List<string>();
+            lnArgs.Add("-s");
+            lnArgs.Add(victim);
+            lnArgs.Add(consentPath);
+            ProcessResult lnr = Process.CaptureSafe("/bin/ln", lnArgs);
+            if (lnr.exitCode == 0) {
+                Check("symlink consent write blocked", !tampered.RecordConsent("2026.12-r2", "2026.12", false));
+                Check("symlink victim untouched", File.ReadAllText(victim) == "KEEP_INTACT");
+                File.Delete(consentPath);
+            }
+            #endif
+
+            // 7. 第三方开源许可汇编与传染性协议（GPL/AGPL/SSPL）门禁检测。
+            lc.ClearNotices();
+            lc.RegisterDefaultZanDesktopNotices();
+            lc.RegisterNotice("ECMA-376 / RFC 6455 Open Specs", "Standard-Spec", "ECMA / IETF", "Clean-room protocol implementation");
+            string badComp = "";
+            Check("permissive notices pass gate", lc.NoticeCount() == 4 && lc.VerifyPermissiveOnly(out badComp) && badComp == "");
+            string md = lc.FormatAttributionMarkdown("Zan Test Suite");
+            Check("markdown summary includes product and Tabler Icons",
+                md.IndexOf("Zan Test Suite") >= 0 && md.IndexOf("Tabler Icons") >= 0);
+
+            lc.RegisterNotice("ContaminatedLib", "GPL-3.0-only", "Example Org", "Static link");
+            Check("GPL-3.0 component blocked by gate",
+                !lc.VerifyPermissiveOnly(out badComp) && badComp.IndexOf("ContaminatedLib") >= 0);
+
+            lc.ClearNotices();
+            lc.RegisterNotice("SaasCopyleft", "AGPL-3.0", "Example Org", "Embedded");
+            Check("AGPL-3.0 component blocked by gate",
+                !lc.VerifyPermissiveOnly(out badComp) && badComp.IndexOf("SaasCopyleft") >= 0);
+
+            Console.WriteLine("LEGAL_COMPLIANCE_ALL_OK");
+        } finally {
+            try {
+                string[] names = new string[] { "LICENSE", "EULA.md", "PRIVACY.md", "THIRD_PARTY_NOTICES.md" };
+                for (int i = 0; i < names.Length; i = i + 1) {
+                    string fp = Path.Combine(bundleDir, names[i]);
+                    if (File.Exists(fp)) { File.Delete(fp); }
+                }
+                string cp = Path.Combine(stateDir, "consent.json");
+                if (File.Exists(cp)) { File.Delete(cp); }
+                string vp = Path.Combine(baseTmp, "victim.txt");
+                if (File.Exists(vp)) { File.Delete(vp); }
+                if (Directory.Exists(bundleDir)) { Directory.Delete(bundleDir); }
+                if (Directory.Exists(stateDir)) { Directory.Delete(stateDir); }
+                if (Directory.Exists(baseTmp)) { Directory.Delete(baseTmp); }
+            } catch (Exception) { }
+        }
+    }
+}

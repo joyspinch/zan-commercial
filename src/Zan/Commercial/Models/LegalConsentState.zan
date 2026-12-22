@@ -1,0 +1,48 @@
+using System;
+
+namespace Zan.Commercial;
+
+// 商业桌面软件 EULA 与隐私政策同意状态快照（HMAC-SHA256 防篡改签名、默认零遥测）。
+public class LegalConsentState {
+    public string product;
+    public string eulaVersion;
+    public string privacyVersion;
+    public string eulaSha256;
+    public string privacySha256;
+    public string deviceFp;
+    public bool accepted;
+    public bool telemetryOptIn;
+    public long acceptedAt;
+    public string salt;
+    public string mac;
+
+    public LegalConsentState() {
+        this.product = "";
+        this.eulaVersion = "";
+        this.privacyVersion = "";
+        this.eulaSha256 = "";
+        this.privacySha256 = "";
+        this.deviceFp = "";
+        this.accepted = false;
+        this.telemetryOptIn = false;
+        this.acceptedAt = 0L;
+        this.salt = "";
+        this.mac = "";
+    }
+
+    public LegalConsentState Clone() {
+        LegalConsentState c = new LegalConsentState();
+        c.product = this.product;
+        c.eulaVersion = this.eulaVersion;
+        c.privacyVersion = this.privacyVersion;
+        c.eulaSha256 = this.eulaSha256;
+        c.privacySha256 = this.privacySha256;
+        c.deviceFp = this.deviceFp;
+        c.accepted = this.accepted;
+        c.telemetryOptIn = this.telemetryOptIn;
+        c.acceptedAt = this.acceptedAt;
+        c.salt = this.salt;
+        c.mac = this.mac;
+        return c;
+    }
+}

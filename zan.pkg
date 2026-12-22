@@ -1,7 +1,7 @@
 name = "Zan.Commercial"
 namespace_root = "Zan.Commercial"
-version = "1.0.0"
-description = "Commercial licensing client module with RS256 offline certificate verification and Keychain-backed session storage for Zan"
+version = "1.1.0"
+description = "Commercial licensing, EULA/privacy consent ledger, and open-source attribution compliance module for Zan"
 author = "Zan Team"
 license = "LicenseRef-Zan-MIT-Custom"
 capabilities = ["File", "Net", "Native", "Process"]

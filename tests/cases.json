@@ -1,14 +1,27 @@
 {
   "commercial_industrial_hardening": {
     "arc": true,
-    "flags": ["-Os"],
+    "flags": [
+      "-Os"
+    ],
     "out": "tests/conformance/commercial_industrial_hardening.out",
     "src": "tests/conformance/commercial_industrial_hardening.zan"
   },
   "commercial_keychain_session": {
     "arc": true,
-    "flags": ["--strict-null"],
+    "flags": [
+      "--strict-null"
+    ],
     "out": "tests/conformance/commercial_keychain_session.out",
     "src": "tests/conformance/commercial_keychain_session.zan"
+  },
+  "commercial_legal_compliance": {
+    "arc": true,
+    "flags": [
+      "-Os",
+      "--strict-null"
+    ],
+    "out": "tests/conformance/commercial_legal_compliance.out",
+    "src": "tests/conformance/commercial_legal_compliance.zan"
   }
 }

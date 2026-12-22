@@ -1,0 +1,31 @@
+using System;
+
+namespace Zan.Commercial;
+
+// 第三方开源组件、字体图标与开放标准声明条目（强类型实体，用于发版与关于页开源合规汇编）。
+public class ThirdPartyNoticeEntry {
+    public string componentName;
+    public string spdxLicense;
+    public string copyrightHolder;
+    public string usageScope;
+
+    public ThirdPartyNoticeEntry(string componentName, string spdxLicense,
+                                 string copyrightHolder, string usageScope) {
+        this.componentName = componentName != null ? componentName.Trim() : "";
+        this.spdxLicense = spdxLicense != null ? spdxLicense.Trim() : "";
+        this.copyrightHolder = copyrightHolder != null ? copyrightHolder.Trim() : "";
+        this.usageScope = usageScope != null ? usageScope.Trim() : "";
+    }
+
+    public bool IsCopyleftRestricted() {
+        string upper = this.spdxLicense.ToUpper();
+        if (upper.Length == 0) { return true; }
+        // 允许 LGPL 动态库例外以外的宽松许可证（MIT / BSD / Apache-2.0 / ISC / Zlib / CC0 / Public-Domain / Standard-Spec）；
+        // 严禁在商业闭源发行物中静态链接或混入 GPL / AGPL / SSPL 传染性协议组件。
+        if (upper.IndexOf("AGPL") >= 0 || upper.IndexOf("SSPL") >= 0) { return true; }
+        if (upper.IndexOf("GPL") >= 0 && upper.IndexOf("LGPL") < 0 && upper.IndexOf("CLASSPATH") < 0) {
+            return true;
+        }
+        return false;
+    }
+}

@@ -1,0 +1,458 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Text;
+using Zan.Desktop.Management;
+using Zan.IO;
+using Zan.Json;
+using Zan.Security.Cryptography;
+
+namespace Zan.Commercial;
+
+// 商业桌面软件合规治理中心（p2-3）：
+//   1. EULA 与隐私声明首次同意/版本升级重签台账（HMAC-SHA256 认证、原子 .tmp 落盘、符号链接阻断、telemetryOptIn 默认 false）；
+//   2. 随包四件套合规文档（LICENSE / EULA.md / PRIVACY.md / THIRD_PARTY_NOTICES.md）跨平台定位、SHA-256 摘要与完整性核验；
+//   3. 第三方开源组件许可汇编与零 GPL/AGPL/SSPL 传染性协议静态门禁。
+public class LegalCompliance {
+    public string vendor = "zan";
+    public string product = "app";
+    private string customStateDir = "";
+    private string customBundleDir = "";
+    private LegalConsentState? state = null;
+    private List<ThirdPartyNoticeEntry> notices = new List<ThirdPartyNoticeEntry>();
+
+    private const long MaxLegalDocBytes = 4194304L;
+    private const long MaxConsentFileBytes = 262144L;
+
+    public static LegalCompliance? shared = null;
+    private static readonly object sharedLock = new object();
+
+    public static LegalCompliance Shared() {
+        LegalConsentState? unused = null;
+        if (unused != null) { }
+        LegalCompliance? cur = LegalCompliance.shared;
+        if (cur != null) { return cur; }
+        lock (LegalCompliance.sharedLock) {
+            if (LegalCompliance.shared == null) {
+                LegalCompliance.shared = new LegalCompliance();
+            }
+            return LegalCompliance.shared!;
+        }
+    }
+
+    public LegalCompliance Configure(string vendorName, string productId) {
+        this.vendor = LegalCompliance.SafeSegment(vendorName, "zan");
+        this.product = LegalCompliance.SafeSegment(productId, "app");
+        this.state = null;
+        return this;
+    }
+
+    public LegalCompliance WithStateDir(string dir) {
+        this.customStateDir = dir != null ? dir.Trim() : "";
+        this.state = null;
+        return this;
+    }
+
+    public LegalCompliance WithBundleDir(string dir) {
+        this.customBundleDir = dir != null ? dir.Trim() : "";
+        return this;
+    }
+
+    private static string SafeSegment(string? raw, string fallback) {
+        if (raw == null || raw.Length == 0 || raw == "." || raw == "..") { return fallback; }
+        for (int i = 0; i < raw.Length; i = i + 1) {
+            int c = raw[i] & 255;
+            bool ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90)
+                || (c >= 97 && c <= 122) || c == 45 || c == 46 || c == 95;
+            if (!ok) { return fallback; }
+        }
+        return raw;
+    }
+
+    private static bool IsAllowedDocName(string? fileName) {
+        if (fileName == null || fileName.Length == 0) { return false; }
+        return fileName == "LICENSE"
+            || fileName == "EULA.md"
+            || fileName == "PRIVACY.md"
+            || fileName == "THIRD_PARTY_NOTICES.md";
+    }
+
+    public static List<string> RequiredLegalFileNames() {
+        List<string> list = new List<string>();
+        list.Add("LICENSE");
+        list.Add("EULA.md");
+        list.Add("PRIVACY.md");
+        list.Add("THIRD_PARTY_NOTICES.md");
+        return list;
+    }
+
+    public string DeviceFp() {
+        string raw = KnownFolders.UserName() + "@" + KnownFolders.ComputerName();
+        return Hex.Encode(Sha256.Hash(raw, raw.Length), 32).Substring(0, 16);
+    }
+
+    public string StateDir() {
+        if (this.customStateDir.Length > 0) {
+            return this.customStateDir.Replace("\\", "/");
+        }
+        return KnownFolders.Home() + "/.zan-license/"
+            + LegalCompliance.SafeSegment(this.vendor, "zan") + "/"
+            + LegalCompliance.SafeSegment(this.product, "app");
+    }
+
+    public string ConsentPath() {
+        return this.StateDir() + "/consent.json";
+    }
+
+    public static string ComputeDocSha256(string? content) {
+        string s = content != null ? content : "";
+        return Hex.Encode(Sha256.Hash(s, s.Length), 32);
+    }
+
+    private List<string> CandidateBundleDirs() {
+        List<string> dirs = new List<string>();
+        if (this.customBundleDir.Length > 0) {
+            dirs.Add(this.customBundleDir);
+        } else {
+            string exeDir = Environment.ExeDir();
+            if (exeDir != null && exeDir.Length > 0) {
+                dirs.Add(exeDir);
+                string macRes = Path.Combine(Path.Combine(exeDir, ".."), "Resources");
+                dirs.Add(macRes);
+            }
+            string cwd = Directory.GetCurrentDirectory();
+            if (cwd != null && cwd.Length > 0) {
+                dirs.Add(cwd);
+            }
+        }
+        return dirs;
+    }
+
+    public string ResolveLegalDocPath(string fileName) {
+        if (!LegalCompliance.IsAllowedDocName(fileName)) { return ""; }
+        List<string> dirs = this.CandidateBundleDirs();
+        for (int i = 0; i < dirs.Count; i = i + 1) {
+            string d = dirs[i];
+            if (d.Length == 0) { continue; }
+            try {
+                if (Directory.Exists(d) && File.IsReparsePoint(d)) { continue; }
+                string cand = Path.Combine(d, fileName);
+                if (File.Exists(cand) && !File.IsReparsePoint(cand)) {
+                    long sz = File.GetSize64(cand);
+                    if (sz > 0L && sz <= LegalCompliance.MaxLegalDocBytes) {
+                        return cand;
+                    }
+                }
+            } catch (Exception) { }
+        }
+        return "";
+    }
+
+    public string ReadLegalDoc(string fileName) {
+        string path = this.ResolveLegalDocPath(fileName);
+        if (path.Length == 0) { return ""; }
+        try {
+            if (File.IsReparsePoint(path)) { return ""; }
+            long sz = File.GetSize64(path);
+            if (sz <= 0L || sz > LegalCompliance.MaxLegalDocBytes) { return ""; }
+            string text = File.ReadAllText(path);
+            return text != null ? text : "";
+        } catch (Exception) {
+            return "";
+        }
+    }
+
+    public bool ValidateBundledDocs(out string report) {
+        List<string> req = LegalCompliance.RequiredLegalFileNames();
+        for (int i = 0; i < req.Count; i = i + 1) {
+            string fn = req[i];
+            string body = this.ReadLegalDoc(fn);
+            if (body.Trim().Length < 64) {
+                report = "missing_or_empty:" + fn;
+                return false;
+            }
+            if (body.IndexOf("<INSERT") >= 0 || body.IndexOf("TODO:") >= 0 || body.IndexOf("[TBD]") >= 0) {
+                report = "unresolved_placeholder:" + fn;
+                return false;
+            }
+        }
+        string noticesDoc = this.ReadLegalDoc("THIRD_PARTY_NOTICES.md");
+        if (noticesDoc.IndexOf("MIT") < 0) {
+            report = "missing_sdk_attribution:THIRD_PARTY_NOTICES.md";
+            return false;
+        }
+        string privacyDoc = this.ReadLegalDoc("PRIVACY.md");
+        if (privacyDoc.IndexOf("隐私") < 0 && privacyDoc.IndexOf("Privacy") < 0) {
+            report = "invalid_privacy_policy:PRIVACY.md";
+            return false;
+        }
+        string eulaDoc = this.ReadLegalDoc("EULA.md");
+        if (eulaDoc.IndexOf("EULA") < 0 && eulaDoc.IndexOf("许可") < 0) {
+            report = "invalid_eula:EULA.md";
+            return false;
+        }
+        report = "ok";
+        return true;
+    }
+
+    // ---- 同意台账签名与持久化 ----
+
+    private string ConsentAuthKey() {
+        return "zan-consent-key-v1|" + this.DeviceFp();
+    }
+
+    public static string ConsentCanonical(LegalConsentState s) {
+        return "zan-consent-v1|" + s.product + "|" + s.eulaVersion + "|" + s.privacyVersion
+            + "|" + s.eulaSha256 + "|" + s.privacySha256 + "|" + s.deviceFp
+            + "|" + (s.accepted ? "1" : "0") + "|" + (s.telemetryOptIn ? "1" : "0")
+            + "|" + Convert.ToString(s.acceptedAt) + "|" + s.salt;
+    }
+
+    public string ComputeConsentMac(LegalConsentState s) {
+        string canonical = LegalCompliance.ConsentCanonical(s);
+        string key = this.ConsentAuthKey();
+        byte[] mac = Hmac.Sha256Mac(key, key.Length, canonical, canonical.Length);
+        return Hex.Encode(mac, mac.Length);
+    }
+
+    public bool ConsentAuthOk(LegalConsentState? s) {
+        if (s == null || s.mac.Length == 0 || s.salt.Length == 0) { return false; }
+        string expected = this.ComputeConsentMac(s);
+        return Jwt.FixedEquals(s.mac, s.mac.Length, expected, expected.Length);
+    }
+
+    private LegalConsentState EnsureLoaded() {
+        LegalConsentState? existing = this.state;
+        if (existing != null) { return existing; }
+        LegalConsentState fresh = new LegalConsentState();
+        fresh.product = this.product;
+        fresh.deviceFp = this.DeviceFp();
+        this.state = fresh;
+        try {
+            string p = this.ConsentPath();
+            if (!File.Exists(p) || File.IsReparsePoint(p)) { return fresh; }
+            long sz = File.GetSize64(p);
+            if (sz <= 0L || sz > LegalCompliance.MaxConsentFileBytes) { return fresh; }
+            JsonValue? o = JsonValue.ParseLenient(File.ReadAllText(p));
+            if (o == null || !o.IsObject()) { return fresh; }
+            LegalConsentState cand = new LegalConsentState();
+            cand.product = o.Str("product", "");
+            cand.eulaVersion = o.Str("eula_version", "");
+            cand.privacyVersion = o.Str("privacy_version", "");
+            cand.eulaSha256 = o.Str("eula_sha256", "").ToLower();
+            cand.privacySha256 = o.Str("privacy_sha256", "").ToLower();
+            cand.deviceFp = o.Str("device_fp", "");
+            cand.accepted = o.Int("accepted", 0) != 0;
+            cand.telemetryOptIn = o.Int("telemetry_opt_in", 0) != 0;
+            cand.acceptedAt = o.Long("accepted_at", 0L);
+            cand.salt = o.Str("salt", "").ToLower();
+            cand.mac = o.Str("auth", "").ToLower();
+            if (this.ConsentAuthOk(cand)
+                && cand.product == this.product
+                && cand.deviceFp == this.DeviceFp()) {
+                this.state = cand;
+                return cand;
+            }
+        } catch (Exception) { }
+        return fresh;
+    }
+
+    public LegalConsentState CurrentConsent() {
+        return this.EnsureLoaded().Clone();
+    }
+
+    public bool NeedsConsent(string requiredEulaVersion, string requiredPrivacyVersion) {
+        string reqEula = requiredEulaVersion != null ? requiredEulaVersion.Trim() : "";
+        string reqPriv = requiredPrivacyVersion != null ? requiredPrivacyVersion.Trim() : "";
+        LegalConsentState cur = this.EnsureLoaded();
+        if (!cur.accepted || !this.ConsentAuthOk(cur)) { return true; }
+        if (cur.product != this.product || cur.deviceFp != this.DeviceFp()) { return true; }
+        if (reqEula.Length > 0 && cur.eulaVersion != reqEula) { return true; }
+        if (reqPriv.Length > 0 && cur.privacyVersion != reqPriv) { return true; }
+
+        string liveEula = this.ReadLegalDoc("EULA.md");
+        if (liveEula.Length > 0 && cur.eulaSha256.Length > 0) {
+            if (LegalCompliance.ComputeDocSha256(liveEula) != cur.eulaSha256) { return true; }
+        }
+        string livePriv = this.ReadLegalDoc("PRIVACY.md");
+        if (livePriv.Length > 0 && cur.privacySha256.Length > 0) {
+            if (LegalCompliance.ComputeDocSha256(livePriv) != cur.privacySha256) { return true; }
+        }
+        return false;
+    }
+
+    public bool RecordConsent(string eulaVersion, string privacyVersion, bool telemetryOptIn = false) {
+        string ev = eulaVersion != null && eulaVersion.Trim().Length > 0 ? eulaVersion.Trim() : "1.0";
+        string pv = privacyVersion != null && privacyVersion.Trim().Length > 0 ? privacyVersion.Trim() : "1.0";
+        byte[]? saltBytes = RandomNumberGenerator.GetBytes(32);
+        if (saltBytes == null || saltBytes.Length < 32) { return false; }
+
+        string eulaBody = this.ReadLegalDoc("EULA.md");
+        string privBody = this.ReadLegalDoc("PRIVACY.md");
+
+        LegalConsentState next = new LegalConsentState();
+        next.product = this.product;
+        next.eulaVersion = ev;
+        next.privacyVersion = pv;
+        next.eulaSha256 = eulaBody.Length > 0 ? LegalCompliance.ComputeDocSha256(eulaBody) : "";
+        next.privacySha256 = privBody.Length > 0 ? LegalCompliance.ComputeDocSha256(privBody) : "";
+        next.deviceFp = this.DeviceFp();
+        next.accepted = true;
+        next.telemetryOptIn = telemetryOptIn;
+        next.acceptedAt = DateTime.UtcNow().ToUnixSeconds();
+        next.salt = Hex.Encode(saltBytes, 32);
+        next.mac = this.ComputeConsentMac(next);
+
+        if (!this.WriteConsentAtomic(next)) { return false; }
+        this.state = next;
+        return true;
+    }
+
+    public bool SetTelemetryOptIn(bool optIn, string requiredEulaVersion, string requiredPrivacyVersion) {
+        if (this.NeedsConsent(requiredEulaVersion, requiredPrivacyVersion)) {
+            return false;
+        }
+        LegalConsentState cur = this.EnsureLoaded().Clone();
+        cur.telemetryOptIn = optIn;
+        cur.mac = this.ComputeConsentMac(cur);
+        if (!this.WriteConsentAtomic(cur)) { return false; }
+        this.state = cur;
+        return true;
+    }
+
+    public bool IsTelemetryAllowed(string requiredEulaVersion = "", string requiredPrivacyVersion = "") {
+        if (this.NeedsConsent(requiredEulaVersion, requiredPrivacyVersion)) {
+            return false;
+        }
+        LegalConsentState cur = this.EnsureLoaded();
+        return cur.accepted && cur.telemetryOptIn && this.ConsentAuthOk(cur);
+    }
+
+    private bool WriteConsentAtomic(LegalConsentState s) {
+        try {
+            string dir = this.StateDir();
+            if (!Directory.Exists(dir)) {
+                Directory.CreateDirectoryRecursive(dir);
+            }
+            if (File.IsReparsePoint(dir)) { return false; }
+            string dst = this.ConsentPath();
+            if (File.Exists(dst) && File.IsReparsePoint(dst)) { return false; }
+            string tmp = dst + ".tmp";
+            if (File.Exists(tmp)) {
+                if (File.IsReparsePoint(tmp)) { return false; }
+                File.Delete(tmp);
+            }
+
+            JsonValue o = JsonValue.NewObject();
+            o["product"] = s.product;
+            o["eula_version"] = s.eulaVersion;
+            o["privacy_version"] = s.privacyVersion;
+            o["eula_sha256"] = s.eulaSha256;
+            o["privacy_sha256"] = s.privacyVersion.Length >= 0 ? s.privacySha256 : "";
+            o["device_fp"] = s.deviceFp;
+            o["accepted"] = s.accepted ? 1 : 0;
+            o["telemetry_opt_in"] = s.telemetryOptIn ? 1 : 0;
+            o["accepted_at"] = s.acceptedAt;
+            o["salt"] = s.salt;
+            o["auth"] = s.mac;
+
+            File.WriteAllText(tmp, o.ToJson());
+            if (File.IsReparsePoint(tmp)) {
+                try { File.Delete(tmp); } catch (Exception) { }
+                return false;
+            }
+            if (File.Exists(dst)) {
+                if (File.IsReparsePoint(dst)) {
+                    try { File.Delete(tmp); } catch (Exception) { }
+                    return false;
+                }
+                File.Delete(dst);
+            }
+            File.Move(tmp, dst);
+            return true;
+        } catch (Exception) {
+            return false;
+        }
+    }
+
+    public void RevokeConsent() {
+        LegalConsentState cleared = new LegalConsentState();
+        cleared.product = this.product;
+        cleared.deviceFp = this.DeviceFp();
+        this.state = cleared;
+        try {
+            string dst = this.ConsentPath();
+            if (File.Exists(dst) && !File.IsReparsePoint(dst)) {
+                File.Delete(dst);
+            }
+        } catch (Exception) { }
+    }
+
+    // ---- 第三方开源许可汇编与传染性协议门禁 ----
+
+    public void ClearNotices() {
+        this.notices.Clear();
+    }
+
+    public void RegisterNotice(string componentName, string spdxLicense,
+                               string copyrightHolder, string usageScope) {
+        if (componentName == null || componentName.Trim().Length == 0) { return; }
+        string target = componentName.Trim();
+        for (int i = 0; i < this.notices.Count; i = i + 1) {
+            if (this.notices[i].componentName == target) {
+                this.notices[i] = new ThirdPartyNoticeEntry(target, spdxLicense, copyrightHolder, usageScope);
+                return;
+            }
+        }
+        this.notices.Add(new ThirdPartyNoticeEntry(target, spdxLicense, copyrightHolder, usageScope));
+    }
+
+    public void RegisterDefaultZanDesktopNotices() {
+        this.RegisterNotice("Zan Language Runtime & Standard Library", "MIT", "Zan Team", "Core AOT runtime, ARC memory management, and cross-platform standard library");
+        this.RegisterNotice("Zan Desktop & GUI Foundation Packages", "MIT", "Zan Team", "Zan.Gui, Zan.Keychain, Zan.Commercial, Zan.AppUpdate, Zan.Diagnostics, Zan.Json, Zan.Security, Zan.Net");
+        this.RegisterNotice("Tabler Icons", "MIT", "Paweł Kuna & Tabler Contributors", "Embedded vector UI icon glyphs in Zan.Gui");
+    }
+
+    public int NoticeCount() {
+        return this.notices.Count;
+    }
+
+    public bool VerifyPermissiveOnly(out string offendingComponent) {
+        offendingComponent = "";
+        for (int i = 0; i < this.notices.Count; i = i + 1) {
+            ThirdPartyNoticeEntry entry = this.notices[i];
+            if (entry.IsCopyleftRestricted()) {
+                offendingComponent = entry.componentName + " (" + entry.spdxLicense + ")";
+                return false;
+            }
+        }
+        return true;
+    }
+
+    public string FormatAttributionMarkdown(string productTitle) {
+        string title = productTitle != null && productTitle.Trim().Length > 0
+            ? productTitle.Trim()
+            : this.product;
+        StringBuilder sb = new StringBuilder();
+        sb.Append("# Third-Party Notices — ");
+        sb.Append(title);
+        sb.Append("\n\n");
+        sb.Append(title);
+        sb.Append(" incorporates or references the following permissive open-source components and open technical specifications. No GPL, AGPL, or SSPL copyleft code is linked into this commercial product.\n\n");
+        for (int i = 0; i < this.notices.Count; i = i + 1) {
+            ThirdPartyNoticeEntry e = this.notices[i];
+            sb.Append("## ");
+            sb.Append(Convert.ToString(i + 1));
+            sb.Append(". ");
+            sb.Append(e.componentName);
+            sb.Append("\n- **License**: ");
+            sb.Append(e.spdxLicense);
+            sb.Append("\n- **Copyright**: ");
+            sb.Append(e.copyrightHolder);
+            sb.Append("\n- **Scope**: ");
+            sb.Append(e.usageScope);
+            sb.Append("\n\n");
+        }
+        return sb.ToString();
+    }
+}
