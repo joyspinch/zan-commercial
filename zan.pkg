@@ -1,14 +1,15 @@
 name = "Zan.Commercial"
 namespace_root = "Zan.Commercial"
 version = "1.0.0"
-description = "[experimental] Commercial licensing client module for Zan"
+description = "Commercial licensing client module with RS256 offline certificate verification and Keychain-backed session storage for Zan"
 author = "Zan Team"
 license = "LicenseRef-Zan-MIT-Custom"
-capabilities = ["File", "Net"]
+capabilities = ["File", "Net", "Native", "Process"]
 
 [dependencies]
 Zan.Desktop = { version = "^1.0.0", source = "github:joyspinch/zan-desktop#main" }
 Zan.IO = { version = "^1.0.0", source = "github:joyspinch/zan-io#main" }
 Zan.Json = { version = "^1.0.0", source = "github:joyspinch/zan-json#main" }
+Zan.Keychain = { version = "^0.1.0", source = "github:joyspinch/zan-keychain#main" }
 Zan.Net = { version = "^1.0.0", source = "github:joyspinch/zan-net#main" }
 Zan.Security = { version = "^1.0.0", source = "github:joyspinch/zan-security#main" }

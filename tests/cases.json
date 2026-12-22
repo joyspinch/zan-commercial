@@ -1,7 +1,14 @@
 {
   "commercial_industrial_hardening": {
     "arc": true,
+    "flags": ["-Os"],
     "out": "tests/conformance/commercial_industrial_hardening.out",
     "src": "tests/conformance/commercial_industrial_hardening.zan"
+  },
+  "commercial_keychain_session": {
+    "arc": true,
+    "flags": ["--strict-null"],
+    "out": "tests/conformance/commercial_keychain_session.out",
+    "src": "tests/conformance/commercial_keychain_session.zan"
   }
 }

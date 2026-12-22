@@ -2,6 +2,7 @@ using System;
 using System.IO;
 using Zan.IO;
 using Zan.Json;
+using Zan.Keychain;
 using Zan.Desktop.Management;
 using Zan.Net.External;
 using Zan.Net.Http.Client;
@@ -11,54 +12,71 @@ using Zan.Security.Cryptography;
 namespace Zan.Commercial;
 
 // Zan 商业软件授权客户端（官方基础模板，C 端成品软件接入用）。
-// 与授权服务端模板（templates/server/server-licensing）配对。
+// 与授权服务端模板（templates/server/server-licensing）配对：
+//   - 在线激活 / 登录拿到的 sessionToken 统一托管于 Zan.Keychain（系统钥匙串 / DPAPI / AES-256-GCM 保险箱），
+//     license.json 永不落盘明文会话令牌，并对历史遗留明文 session 自动迁移与磁盘擦除；
+//   - 离线证书模式（signed）强制执行发行方 RSA 公钥 RSASSA-PKCS1-v1_5/SHA-256 验签（fail-closed）。
 public class LicenseClient {
-    // 授权服务端地址（http(s)://host[:port]）。
-    public string serverUrl;
-    // 厂商名（状态目录隔离 + 展示用）。
-    public string vendor;
-    // 产品标识（授权服务端按此签发）。
-    public string product;
-    // 已加载的持久状态（null = 未加载）。
-    public LicenseState state;
-    // 发行方 RSA 公钥（hex 模数/指数）。配置后 signed 模式强制验签：
-    // 证书缺失/验签失败一律拒绝（fail-closed）。
+    public string serverUrl = "";
+    public string vendor = "";
+    public string product = "";
+    public LicenseState? state = null;
     public string vendorKeyHex = "";
     public string vendorKeyExpHex = "010001";
     private string vendorKeys = "";
+    private Keychain? customKeychain = null;
+    private string customStateDir = "";
 
-    public static LicenseClient shared;
-    private static object sharedLock = new object();
+    public static LicenseClient? shared = null;
+    private static readonly object sharedLock = new object();
 
-    // 进程级共享客户端（绝大多数成品软件只用一个授权）。
     public static LicenseClient Shared() {
-        if (LicenseClient.shared != null) { return LicenseClient.shared; }
+        LicenseClient? cur = LicenseClient.shared;
+        if (cur != null) { return cur; }
         lock (LicenseClient.sharedLock) {
             if (LicenseClient.shared == null) { LicenseClient.shared = new LicenseClient(); }
-            return LicenseClient.shared;
+            return LicenseClient.shared!;
         }
     }
 
-    // 授权服务端地址与厂商名（须与授权服务端部署一致）。
+    public LicenseClient WithKeychain(Keychain kc) {
+        this.customKeychain = kc;
+        return this;
+    }
+
+    public LicenseClient WithStateDir(string dir) {
+        this.customStateDir = dir != null ? dir.Trim() : "";
+        return this;
+    }
+
+    private Keychain ResolveKeychain() {
+        Keychain? cur = this.customKeychain;
+        if (cur != null) { return cur; }
+        return Keychain.Shared();
+    }
+
+    private string KeychainService() {
+        return "com.zanlang.commercial." + LicenseClient.SafeDirSegment(this.vendor, "default");
+    }
+
+    private string KeychainAccount() {
+        return LicenseClient.SafeDirSegment(this.product, "app") + ":session";
+    }
+
     public void Server(string url, string vendorName) {
-        this.serverUrl = url;
+        this.serverUrl = url != null ? url : "";
         int end = this.serverUrl.Length;
         while (end > 0 && (this.serverUrl[end - 1] & 255) == 47) { end = end - 1; }
         if (end < this.serverUrl.Length) {
             this.serverUrl = this.serverUrl.Substring(0, end);
         }
-        this.vendor = vendorName;
+        this.vendor = vendorName != null ? vendorName : "";
     }
 
-    // 产品标识。
     public void Product(string productId) {
-        this.product = productId;
+        this.product = productId != null ? productId : "";
     }
 
-    // 配置发行方 RSA 公钥（hex 模数、hex 指数）。配置后
-    // signed 模式强制验签：本地证书无签名或验签失败即拒绝（fail-closed）；
-    // 不配置则 signed 模式直接视为无效状态——离线证书没有可验证的
-    // 信任锚就不该被采信。
     public void VendorPublicKey(string modulusHex, string exponentHex) {
         this.vendorKeys = "";
         this.vendorKeyHex = "";
@@ -82,17 +100,12 @@ public class LicenseClient {
 
     // ---- 状态文件认证 ----
 
-    // 离线证书的规范化签名负载（与 MakeCertificate 逐字节一致）。
     public static string CertCanonical(string product, string deviceFp,
                                 string subject, long expiresAt) {
         return "zan-cert-v1|" + product + "|" + deviceFp + "|" + subject
             + "|" + Convert.ToString(expiresAt);
     }
 
-    // 发行方签发离线证书（发布侧工具，与服务端模板配合）：
-    // 用 RSA 私钥对 CertCanonical 做 RSASSA-PKCS1-v1_5/SHA-256 签名，
-    // 返回可直接交给 InstallCertificate 的证书 JSON。长度一律取自
-    // hex 字符串（Zan byte[] 的 Length 带尾部 NUL 槽，不可作长度）。
     public static string MakeCertificate(string product, string deviceFp,
                                   string subject, long expiresAt,
                                   string modulusHex, string privateExponentHex) {
@@ -104,7 +117,7 @@ public class LicenseClient {
         string canonical = LicenseClient.CertCanonical(product, deviceFp, subject, expiresAt);
         byte[] nBuf = Hex.Decode(modulusHex);
         byte[] dBuf = Hex.Decode(privateExponentHex);
-        byte[] sig = Rsa.SignPkcs1Sha256(canonical, canonical.Length, nBuf,
+        byte[]? sig = Rsa.SignPkcs1Sha256(canonical, canonical.Length, nBuf,
             modulusHex.Length / 2, dBuf, privateExponentHex.Length / 2);
         if (sig == null) { return ""; }
         string sigHex = Hex.Encode(sig, modulusHex.Length / 2);
@@ -112,13 +125,10 @@ public class LicenseClient {
             "subject", subject, "expires_at", expiresAt, "sig", sigHex);
     }
 
-    // 状态认证密钥：由本机指纹派生（换机/换用户即换钥匙，跨机拷贝
-    // 的状态文件在这里就失效）。HMAC 密钥不落盘。
     public string StateAuthKey() {
         return "zan-lic-key-v1|" + this.DeviceFp();
     }
 
-    // 状态字段的规范化串（Persist 与 EnsureLoaded 两侧唯一真相）。
     public static string StateCanonical(LicenseState s) {
         return "zan-lic-v1|" + s.mode + "|" + s.product + "|" + s.subject
             + "|" + s.deviceFp + "|" + s.sessionToken + "|"
@@ -127,8 +137,6 @@ public class LicenseClient {
             + Convert.ToString(s.lastHeartbeat) + "|" + s.salt;
     }
 
-    // 计算状态 HMAC-SHA256（hex）。salt 参与规范化：改字段必须连
-    // MAC 一起重算，而重算需要本机因子派生的密钥。
     public string StateAuth(LicenseState s) {
         string canonical = LicenseClient.StateCanonical(s);
         string key = this.StateAuthKey();
@@ -136,32 +144,29 @@ public class LicenseClient {
         return Hex.Encode(mac, mac.Length);
     }
 
-    // 本地状态认证是否成立（常数时间比较，防逐字节探测）。
     public bool StateAuthOk() {
-        if (this.state.mac.Length == 0) { return false; }
-        string expected = this.StateAuth(this.state);
-        return Jwt.FixedEquals(this.state.mac, this.state.mac.Length,
+        LicenseState? cur = this.state;
+        if (cur == null || cur.mac.Length == 0) { return false; }
+        string expected = this.StateAuth(cur);
+        return Jwt.FixedEquals(cur.mac, cur.mac.Length,
             expected, expected.Length);
     }
 
-    // signed 模式的证书验签：发行方公钥已配置 + 证书签名存在且有效。
     public bool SignedCertOk() {
-        if (this.state == null || this.state.certSig == null) { return false; }
+        LicenseState? cur = this.state;
+        if (cur == null || cur.certSig == null || cur.certSig.Length == 0) { return false; }
         string anchors = this.vendorKeys;
         if (anchors == "") { anchors = TrustedRsaKeys.Single(this.vendorKeyHex, this.vendorKeyExpHex); }
-        string canonical = LicenseClient.CertCanonical(this.state.product,
-            this.state.deviceFp, this.state.subject, this.state.expiresAt);
-        return TrustedRsaKeys.VerifyHex(anchors, canonical, this.state.certSig);
+        string canonical = LicenseClient.CertCanonical(cur.product,
+            cur.deviceFp, cur.subject, cur.expiresAt);
+        return TrustedRsaKeys.VerifyHex(anchors, canonical, cur.certSig);
     }
 
-    // 安装发行方签发的离线证书（signed 模式激活入口）。
-    // 本地只落盘不判真伪；Check() 时按 VendorPublicKey 验签
-    // （fail-closed）。解析失败返回结果对象。
     public LicenseCheckResult InstallCertificate(string certJson) {
         LicenseCheckResult bad = LicenseCheckResult.Fail("bad_state",
             "证书格式非法，请向发行方索取完整证书");
         if (certJson == null || certJson.Length == 0) { return bad; }
-        JsonValue o = JsonValue.ParseLenient(certJson);
+        JsonValue? o = JsonValue.ParseLenient(certJson);
         if (o == null || !o.IsObject()) { return bad; }
         string sig = o.Str("sig", "");
         if (sig.Length == 0) { return bad; }
@@ -186,23 +191,18 @@ public class LicenseClient {
 
     // ---- 本机指纹（隐私纪律：只传哈希，不传原始主机/用户名） ----
 
-    // 本机指纹：用户名 + 机器名的 SHA-256 前 16 hex。服务端只见这个
-    // 稳定哈希，拿不到原始主机信息；重装系统/换用户名才会变。
     public string DeviceFp() {
         string raw = KnownFolders.UserName() + "@"
             + KnownFolders.ComputerName();
         return Hex.Encode(Sha256.Hash(raw, raw.Length), 32).Substring(0, 16);
     }
 
-    // 本机指纹（宿主程序展示"绑定设备"信息用）。
     public string Fingerprint() { return this.DeviceFp(); }
 
-    // 本地授权状态文件路径（复位说明/诊断展示用）。
     public string StateFile() { return this.StatePath(); }
 
     // ---- 状态持久化 ----
 
-    // 规范化状态路径单段：拒绝空串、'.'/'..' 及路径分隔符，防止目录遍历。
     private static string SafeDirSegment(string raw, string fallback) {
         if (raw == null || raw.Length == 0 || raw == "." || raw == "..") { return fallback; }
         for (int i = 0; i < raw.Length; i = i + 1) {
@@ -214,8 +214,10 @@ public class LicenseClient {
         return raw;
     }
 
-    // 状态文件目录：~/.zan-license/<vendor>/<product>/（可整体删除复位）。
     public string StateDir() {
+        if (this.customStateDir.Length > 0) {
+            return this.customStateDir.Replace("\\", "/");
+        }
         string vendorDir = LicenseClient.SafeDirSegment(this.vendor, "default");
         string productDir = LicenseClient.SafeDirSegment(this.product, "app");
         return KnownFolders.Home() + "/.zan-license/" + vendorDir
@@ -226,61 +228,99 @@ public class LicenseClient {
 
     private const long MaxStateFileBytes = 1048576L;
 
-    // 载入持久状态；文件缺失/损坏返回空状态（调用方读 .ok 判断）。
+    private LicenseState EnsureLoadedState() {
+        this.EnsureLoaded();
+        if (this.state == null) {
+            this.state = new LicenseState();
+        }
+        return this.state!;
+    }
+
     public void EnsureLoaded() {
         if (this.state != null) { return; }
-        this.state = new LicenseState();
+        LicenseState loaded = new LicenseState();
+        this.state = loaded;
         try {
             string statePath = this.StatePath();
             if (File.Exists(statePath)) {
                 long sz = File.GetSize64(statePath);
                 if (sz < 0L || sz > LicenseClient.MaxStateFileBytes) { return; }
-                JsonValue o = JsonValue.ParseLenient(
-                    File.ReadAllText(statePath));
+                JsonValue? o = JsonValue.ParseLenient(File.ReadAllText(statePath));
                 if (o != null && o.IsObject()) {
-                    this.state.mode = o.Str("mode", "");
-                    this.state.product = o.Str("product", "");
-                    this.state.subject = o.Str("subject", "");
-                    this.state.deviceFp = o.Str("device_fp", "");
-                    this.state.sessionToken = o.Str("session", "");
-                    this.state.expiresAt = o.Long("expires_at", 0);
-                    this.state.graceSeconds = o.Int("grace_seconds", 0);
-                    this.state.lastHeartbeat = o.Long("last_seen", 0);
-                    // 状态认证三元组：无 auth 的旧格式文件会被 Check()
-                    // 判为篡改态作废（fail-closed 迁移）。
-                    this.state.salt = o.Str("salt", "");
-                    this.state.mac = o.Str("auth", "").ToLower();
-                    this.state.certSig = o.Str("sig", "").ToLower();
+                    loaded.mode = o.Str("mode", "");
+                    loaded.product = o.Str("product", "");
+                    loaded.subject = o.Str("subject", "");
+                    loaded.deviceFp = o.Str("device_fp", "");
+                    string legacyDiskSession = o.Str("session", "");
+                    loaded.expiresAt = o.Long("expires_at", 0);
+                    loaded.graceSeconds = o.Int("grace_seconds", 0);
+                    loaded.lastHeartbeat = o.Long("last_seen", 0);
+                    loaded.salt = o.Str("salt", "");
+                    loaded.mac = o.Str("auth", "").ToLower();
+                    loaded.certSig = o.Str("sig", "").ToLower();
+
+                    Keychain kc = this.ResolveKeychain();
+                    string kcSession = kc.TryGet(this.KeychainService(), this.KeychainAccount(), "");
+                    if (kcSession.Length > 0) {
+                        loaded.sessionToken = kcSession;
+                        if (legacyDiskSession.Length > 0) {
+                            this.ScrubLegacyDiskSession(statePath, o);
+                        }
+                    } else if (legacyDiskSession.Length > 0) {
+                        loaded.sessionToken = legacyDiskSession;
+                        if (kc.Set(this.KeychainService(), this.KeychainAccount(), legacyDiskSession)) {
+                            this.ScrubLegacyDiskSession(statePath, o);
+                        }
+                    }
                 }
             }
-        } catch (Exception ex) {
+        } catch (Exception) {
             // 状态读不出 = 未激活；不能让坏文件挡住启动。
         }
     }
 
-    // 把当前状态写回磁盘（带 HMAC 认证字段）；返回是否落盘成功。
+    private void ScrubLegacyDiskSession(string statePath, JsonValue parsedObj) {
+        try {
+            parsedObj.Set("session", JsonValue.NewStr(""));
+            File.WriteAllText(statePath, parsedObj.ToJson());
+        } catch (Exception) { }
+    }
+
     public bool TryPersist() {
         try {
-            if (this.state.salt.Length == 0) {
-                byte[] salt = RandomNumberGenerator.GetBytes(32);
+            LicenseState cur = this.EnsureLoadedState();
+            if (cur.salt.Length == 0) {
+                byte[]? salt = RandomNumberGenerator.GetBytes(32);
                 if (salt == null || salt.Length < 32) { return false; }
-                this.state.salt = Hex.Encode(salt, 32);
+                cur.salt = Hex.Encode(salt, 32);
             }
-            // 内存态同步：auth 既写进文件也留在 state 上，Persist 后
-            // 不重载文件直接 Check() 也要能过认证。
-            string mac = this.StateAuth(this.state);
-            this.state.mac = mac;
+            Keychain kc = this.ResolveKeychain();
+            if (cur.sessionToken.Length > 0) {
+                if (!kc.Set(this.KeychainService(), this.KeychainAccount(), cur.sessionToken)) {
+                    return false;
+                }
+            } else {
+                kc.Delete(this.KeychainService(), this.KeychainAccount());
+            }
+
+            string mac = this.StateAuth(cur);
+            cur.mac = mac;
             Directory.CreateDirectoryRecursive(this.StateDir());
             JsonValue o = JsonValue.NewObject();
-            o["mode"] = this.state.mode; o["product"] = this.state.product;
-            o["subject"] = this.state.subject; o["device_fp"] = this.state.deviceFp;
-            o["session"] = this.state.sessionToken; o["expires_at"] = this.state.expiresAt;
-            o["grace_seconds"] = this.state.graceSeconds; o["last_seen"] = this.state.lastHeartbeat;
-            o["salt"] = this.state.salt; o["auth"] = mac;
-            if (this.state.certSig.Length > 0) { o["sig"] = this.state.certSig; }
+            o["mode"] = cur.mode;
+            o["product"] = cur.product;
+            o["subject"] = cur.subject;
+            o["device_fp"] = cur.deviceFp;
+            o["session"] = "";
+            o["expires_at"] = cur.expiresAt;
+            o["grace_seconds"] = cur.graceSeconds;
+            o["last_seen"] = cur.lastHeartbeat;
+            o["salt"] = cur.salt;
+            o["auth"] = mac;
+            if (cur.certSig.Length > 0) { o["sig"] = cur.certSig; }
             File.WriteAllText(this.StatePath(), o.ToJson());
             return true;
-        } catch (Exception ex) {
+        } catch (Exception) {
             return false;
         }
     }
@@ -289,88 +329,71 @@ public class LicenseClient {
         this.TryPersist();
     }
 
-    // 清除本地状态（登出/注销用）。
     public void Forget() {
         this.state = new LicenseState();
+        try {
+            this.ResolveKeychain().Delete(this.KeychainService(), this.KeychainAccount());
+        } catch (Exception) { }
         string p = this.StatePath();
         if (p != null && p.Length > 0 && File.Exists(p)) {
             try {
                 File.Delete(p);
-            } catch (Exception ex) {
-                // 忽略注销时的并发文件竞争，内存授权状态已成功清空
-            }
+            } catch (Exception) { }
         }
     }
 
     // ---- 对外动作 ----
 
-    // 激活码激活。成功后本地持有签发的会话，之后 Check()
-    // 走 online 心跳；服务端拒绝（错码/用尽/终端超限）返回原因。
     public async LicenseCheckResult Activate(string code) {
         return await this.PostActivate(code, "");
     }
 
-    // 账号密码登录授权。服务端校验密码（本方法不传原密码——
-    // 改用 /api/license/login 在服务端换会话），按账号可用授权签发。
-    // 本客户端仅上送账号名+密码给服务端专用端点，服务端返回会话。
     public async LicenseCheckResult Login(string account, string password) {
         return await this.PostLogin(account, password);
     }
 
-    // 总校验入口：启动时与需要时调用。本地有效即放行
-    // （online 模式带最后心跳+宽限期），否则联网复检。绝不抛异常。
-    // 本地状态先过 HMAC 认证：认证失败（手改字段/跨机拷贝/旧格式）
-    // 一律作废本地状态，绝不按其内容放行。
     public async LicenseCheckResult Check() {
-        this.EnsureLoaded();
+        LicenseState cur = this.EnsureLoadedState();
         long now = DateTime.UtcNow().ToUnixSeconds();
-        // 0) 状态认证：HMAC 不成立 = 文件被篡改或来自别的机器。
-        // 内容整体不可信：清空本地状态，只把会话令牌留给静默重登
-        // （令牌真伪由服务端裁决，本地不凭它放行）。
-        if (this.state.mode.Length > 0 && !this.StateAuthOk()) {
-            string savedSession = this.state.sessionToken;
-            this.state = new LicenseState();
-            this.state.product = this.product;
-            this.state.deviceFp = this.DeviceFp();
-            this.state.sessionToken = savedSession;
+        if (cur.mode.Length > 0 && !this.StateAuthOk()) {
+            string savedSession = cur.sessionToken;
+            cur = new LicenseState();
+            cur.product = this.product;
+            cur.deviceFp = this.DeviceFp();
+            cur.sessionToken = savedSession;
+            this.state = cur;
         }
-        // 1) 本地状态检查：产品一致 + 未过期。
-        if (this.state.mode.Length > 0 && this.state.product == this.product) {
-            if (this.state.expiresAt != 0 && this.state.expiresAt <= now) {
+        if (cur.mode.Length > 0 && cur.product == this.product) {
+            if (cur.expiresAt != 0 && cur.expiresAt <= now) {
                 return LicenseCheckResult.Fail("expired",
                     "授权已过期（到期时间见服务端），请续费或更换授权");
             }
-            if (this.state.deviceFp.Length > 0
-                && this.state.deviceFp != this.DeviceFp()) {
+            if (cur.deviceFp.Length > 0
+                && cur.deviceFp != this.DeviceFp()) {
                 return LicenseCheckResult.Fail("device_mismatch",
                     "授权绑定在其他设备，请在服务端解绑后重新激活");
             }
-            // signed 证书模式：本地状态认证 + 发行方公钥验签双门槛，
-            // 缺一即拒绝——手写一个 mode=signed 的 JSON 不再是终身授权。
-            if (this.state.mode == "signed") {
+            if (cur.mode == "signed") {
                 if (!this.SignedCertOk()) {
                     return LicenseCheckResult.Fail("bad_state",
                         "离线证书验证失败（缺发行方公钥/证书被改/未签名），请重新安装证书");
                 }
                 return this.OkResult(now);
             }
-            // account/code/online：本地在宽限期内放行并后台复检。
-            if (this.state.mode == "online" || this.state.mode == "account"
-                || this.state.mode == "code") {
-                long deadline = (this.state.lastHeartbeat > 0
-                        ? this.state.lastHeartbeat : now)
-                    + (long)(this.state.graceSeconds > 0
-                        ? this.state.graceSeconds : 86400);
+            if (cur.mode == "online" || cur.mode == "account"
+                || cur.mode == "code") {
+                long deadline = (cur.lastHeartbeat > 0
+                        ? cur.lastHeartbeat : now)
+                    + (long)(cur.graceSeconds > 0
+                        ? cur.graceSeconds : 86400);
                 if (now <= deadline) {
                     return this.OkResult(now);
                 }
             }
         }
-        // 2) 本地缺状态/超宽限：有会话令牌就静默心跳续期。
-        if (this.state.sessionToken.Length > 0) {
+        if (cur.sessionToken.Length > 0) {
             LicenseCheckResult r = await this.Heartbeat(true);
             if (r.ok) { return r; }
-            // 保留服务端明确拒绝与到期结论，仅在网络层故障时返回 network_fail。
             if (r.reason == "server_reject" || r.reason == "expired") {
                 return r;
             }
@@ -381,14 +404,10 @@ public class LicenseClient {
             "尚未激活：请登录账号或输入激活码");
     }
 
-    // 立即向服务端心跳一次（在线座位占用）。返回服务端结论。
     public async LicenseCheckResult Heartbeat() {
         return await this.Heartbeat(false);
     }
 
-    // 登出并清除本地状态（account/online 模式用）。释放座位的
-    // 通知是尽力而为：Zan 的 HTTP 客户端是 async 通道，同步方法里无法
-    // 等待其完成——通知失败只是座位等心跳过期，不影响本地清理。
     public void Logout() {
         this.EnsureLoaded();
         this.Forget();
@@ -397,49 +416,47 @@ public class LicenseClient {
     // ---- 结果构造 ----
 
     public LicenseCheckResult OkResult(long now) {
+        LicenseState cur = this.EnsureLoadedState();
         LicenseCheckResult r = new LicenseCheckResult();
         r.ok = true;
         r.reason = "";
-        r.expiresAt = this.state.expiresAt;
-        r.graceSeconds = this.state.graceSeconds;
+        r.expiresAt = cur.expiresAt;
+        r.graceSeconds = cur.graceSeconds;
         r.message = "";
         return r;
     }
 
     // ---- 网络（全部返回结果对象，不抛异常） ----
 
-    // 会话心跳：带 session 调 /api/license/heartbeat，服务端校验座位
-    // 与有效期并回发续期窗口；返回的 JSON 即服务端模板的响应契约。
     public async LicenseCheckResult Heartbeat(bool quiet) {
-        this.EnsureLoaded();
+        LicenseState cur = this.EnsureLoadedState();
         try {
             string body = await this.PostJson("/api/license/heartbeat",
-                Json.Obj("product", this.product, "device_fp", this.DeviceFp(), "session", this.state.sessionToken));
+                Json.Obj("product", this.product, "device_fp", this.DeviceFp(), "session", cur.sessionToken));
             if (body.Length == 0) {
                 return LicenseCheckResult.Fail("network_fail",
                     quiet ? "" : "授权服务端不可达");
             }
-            JsonValue env = JsonValue.ParseLenient(body);
+            JsonValue? env = JsonValue.ParseLenient(body);
             if (env == null || !env.IsObject()) {
                 return LicenseCheckResult.Fail("server_reject",
                     quiet ? "" : "授权服务端响应异常");
             }
             string code = env.Str("code", "");
-            JsonValue data = env.Get("data");
+            JsonValue? data = env.Get("data");
             if (code == "0000" && data != null && data.IsObject()) {
-                this.state.product = this.product;
-                this.state.deviceFp = this.DeviceFp();
-                this.state.mode = data.Str("mode", this.state.mode);
-                this.state.expiresAt = data.Long("expires_at", 0);
-                this.state.graceSeconds = data.Int("grace_seconds",
-                    this.state.graceSeconds);
-                this.state.lastHeartbeat = DateTime.UtcNow().ToUnixSeconds();
+                cur.product = this.product;
+                cur.deviceFp = this.DeviceFp();
+                cur.mode = data.Str("mode", cur.mode);
+                cur.expiresAt = data.Long("expires_at", 0);
+                cur.graceSeconds = data.Int("grace_seconds", cur.graceSeconds);
+                cur.lastHeartbeat = DateTime.UtcNow().ToUnixSeconds();
                 if (data.Str("session", "").Length > 0) {
-                    this.state.sessionToken = data.Str("session", "");
+                    cur.sessionToken = data.Str("session", "");
                 }
                 this.Persist();
-                if (this.state.expiresAt != 0
-                    && this.state.expiresAt <= DateTime.UtcNow().ToUnixSeconds()) {
+                if (cur.expiresAt != 0
+                    && cur.expiresAt <= DateTime.UtcNow().ToUnixSeconds()) {
                     return LicenseCheckResult.Fail("expired",
                         "授权已过期，请续费或更换授权");
                 }
@@ -461,22 +478,23 @@ public class LicenseClient {
                 return LicenseCheckResult.Fail("network_fail",
                     "无法连接授权服务端");
             }
-            JsonValue env = JsonValue.ParseLenient(body);
+            JsonValue? env = JsonValue.ParseLenient(body);
             string code2 = env == null ? "" : env.Str("code", "");
-            JsonValue d = env != null && code2 == "0000" ? env.Get("data") : null;
+            JsonValue? d = env != null && code2 == "0000" ? env.Get("data") : null;
             if (d != null && d.IsObject()) {
-                this.state = new LicenseState();
-                this.state.mode = d.Str("mode", "code");
-                this.state.product = this.product;
-                this.state.subject = d.Str("subject", "");
-                this.state.deviceFp = this.DeviceFp();
-                this.state.sessionToken = d.Str("session", "");
-                this.state.expiresAt = d.Long("expires_at", 0);
-                this.state.graceSeconds = d.Int("grace_seconds", 86400);
+                LicenseState next = new LicenseState();
+                next.mode = d.Str("mode", "code");
+                next.product = this.product;
+                next.subject = d.Str("subject", "");
+                next.deviceFp = this.DeviceFp();
+                next.sessionToken = d.Str("session", "");
+                next.expiresAt = d.Long("expires_at", 0);
+                next.graceSeconds = d.Int("grace_seconds", 86400);
                 long now = DateTime.UtcNow().ToUnixSeconds();
-                this.state.lastHeartbeat = now;
+                next.lastHeartbeat = now;
+                this.state = next;
                 this.Persist();
-                if (this.state.expiresAt != 0 && this.state.expiresAt <= now) {
+                if (next.expiresAt != 0 && next.expiresAt <= now) {
                     return LicenseCheckResult.Fail("expired",
                         "授权已过期，请续费或更换授权");
                 }
@@ -498,22 +516,23 @@ public class LicenseClient {
                 return LicenseCheckResult.Fail("network_fail",
                     "无法连接授权服务端");
             }
-            JsonValue env = JsonValue.ParseLenient(body);
+            JsonValue? env = JsonValue.ParseLenient(body);
             string code2 = env == null ? "" : env.Str("code", "");
-            JsonValue d = env != null && code2 == "0000" ? env.Get("data") : null;
+            JsonValue? d = env != null && code2 == "0000" ? env.Get("data") : null;
             if (d != null && d.IsObject()) {
-                this.state = new LicenseState();
-                this.state.mode = d.Str("mode", "account");
-                this.state.product = this.product;
-                this.state.subject = account;
-                this.state.deviceFp = this.DeviceFp();
-                this.state.sessionToken = d.Str("session", "");
-                this.state.expiresAt = d.Long("expires_at", 0);
-                this.state.graceSeconds = d.Int("grace_seconds", 86400);
+                LicenseState next = new LicenseState();
+                next.mode = d.Str("mode", "account");
+                next.product = this.product;
+                next.subject = account;
+                next.deviceFp = this.DeviceFp();
+                next.sessionToken = d.Str("session", "");
+                next.expiresAt = d.Long("expires_at", 0);
+                next.graceSeconds = d.Int("grace_seconds", 86400);
                 long now = DateTime.UtcNow().ToUnixSeconds();
-                this.state.lastHeartbeat = now;
+                next.lastHeartbeat = now;
+                this.state = next;
                 this.Persist();
-                if (this.state.expiresAt != 0 && this.state.expiresAt <= now) {
+                if (next.expiresAt != 0 && next.expiresAt <= now) {
                     return LicenseCheckResult.Fail("expired",
                         "授权已过期，请续费或更换授权");
                 }
@@ -527,11 +546,9 @@ public class LicenseClient {
         }
     }
 
-    // POST JSON 的公共通道：设置 Content-Type、超时预算，返回响应
-    // 正文；连接失败/非 2xx 返回空串（调用方按 network_fail 处理）。
     public async string PostJson(string path, string json) {
         Socket.Initialize();
-        ExternalTarget t = ExternalTarget.Parse(this.serverUrl);
+        ExternalTarget? t = ExternalTarget.Parse(this.serverUrl);
         if (t == null) { return ""; }
         HttpClient cli;
         if (t.Scheme() == "https") {
@@ -550,11 +567,11 @@ public class LicenseClient {
             cli.SetCallPolicy(policy);
             cli.SetTimeout(15000);
             cli.SetHeader("Content-Type", "application/json");
-            HttpResponse resp = await cli.SendBytesAsync("POST", path, json);
+            HttpResponse? resp = await cli.SendBytesAsync("POST", path, json);
             if (resp == null) { return ""; }
             try {
                 if (resp.statusCode < 200 || resp.statusCode >= 300) { return ""; }
-                return resp.body;
+                return resp.body != null ? resp.body : "";
             } finally {
                 resp.Dispose();
             }
@@ -563,18 +580,16 @@ public class LicenseClient {
         }
     }
 
-    // 在线登出：通知服务端释放座位后清本地状态。UI 侧有
-    // 协程上下文时用这个；控制台一次性脚本用同步 Logout() 即可。
     public async LicenseCheckResult LogoutOnline() {
-        this.EnsureLoaded();
+        LicenseState cur = this.EnsureLoadedState();
         LicenseCheckResult r = new LicenseCheckResult();
         r.ok = true;
-        if (this.state.sessionToken.Length > 0) {
+        if (cur.sessionToken.Length > 0) {
             try {
                 string body = await this.PostJson("/api/license/logout",
-                    Json.Obj("product", this.product, "session", this.state.sessionToken));
+                    Json.Obj("product", this.product, "session", cur.sessionToken));
                 if (body.Length == 0) { r.ok = false; r.reason = "network_fail"; }
-            } catch (Exception ex) {
+            } catch (Exception) {
                 r.ok = false;
                 r.reason = "network_fail";
             }

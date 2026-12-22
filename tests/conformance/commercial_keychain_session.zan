@@ -1,0 +1,122 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using Zan.Commercial;
+using Zan.Json;
+using Zan.Keychain;
+
+class Program {
+    static void CleanDir(string dir) {
+        if (!Directory.Exists(dir)) { return; }
+        List<string> files = Directory.GetFileNames(dir);
+        for (int i = 0; i < files.Count; i = i + 1) {
+            string p = dir + "/" + files[i];
+            if (File.Exists(p)) { File.Delete(p); }
+        }
+        try { Directory.Delete(dir); } catch (Exception) { }
+    }
+
+    public static async int Main() {
+        string baseDir = "_scratch/comm_kc_" + Convert.ToString(Environment.ProcessId);
+        string stateDir = baseDir + "/state";
+        string vaultDir = baseDir + "/vault";
+        CleanDir(stateDir);
+        CleanDir(vaultDir);
+        CleanDir(baseDir);
+
+        try {
+            // 1. Online/Code sessionToken persistence: zero plaintext in license.json, stored in Keychain vault
+            Keychain vault = Keychain.CreateVaultOnly(vaultDir);
+            LicenseClient c1 = new LicenseClient()
+                .WithKeychain(vault)
+                .WithStateDir(stateDir);
+            c1.Server("https://license.zan.test", "ZanSuite");
+            c1.Product("zanps");
+
+            LicenseState st = new LicenseState();
+            st.mode = "online";
+            st.product = "zanps";
+            st.subject = "designer@zan.dev";
+            st.deviceFp = c1.DeviceFp();
+            st.sessionToken = "sess_secret_live_token_abc987";
+            st.expiresAt = DateTime.UtcNow().ToUnixSeconds() + 3600L;
+            st.graceSeconds = 3600;
+            st.lastHeartbeat = DateTime.UtcNow().ToUnixSeconds();
+            c1.state = st;
+            bool persisted = c1.TryPersist();
+
+            string diskJson = File.ReadAllText(c1.StatePath());
+            bool noPlainDisk = diskJson.IndexOf("sess_secret_live_token_abc987") < 0;
+
+            LicenseClient c2 = new LicenseClient()
+                .WithKeychain(Keychain.CreateVaultOnly(vaultDir))
+                .WithStateDir(stateDir);
+            c2.Server("https://license.zan.test", "ZanSuite");
+            c2.Product("zanps");
+            LicenseCheckResult r2 = await c2.Check();
+            LicenseState? st2 = c2.state;
+            bool loadedTokenOk = st2 != null && st2.sessionToken == "sess_secret_live_token_abc987";
+            Console.WriteLine("keychain_session=" + (persisted && noPlainDisk && r2.ok && loadedTokenOk ? "1" : "0"));
+
+            // 2. Legacy plaintext "session" in license.json auto-migrates to Keychain and scrubs disk
+            string stateDir2 = baseDir + "/legacy_state";
+            string vaultDir2 = baseDir + "/legacy_vault";
+            Directory.CreateDirectoryRecursive(stateDir2);
+            Keychain legacyKc = Keychain.CreateVaultOnly(vaultDir2);
+
+            LicenseClient helper = new LicenseClient()
+                .WithKeychain(Keychain.CreateInMemory())
+                .WithStateDir(stateDir2);
+            helper.Server("https://license.zan.test", "ZanSuite");
+            helper.Product("zangit");
+            LicenseState leg = new LicenseState();
+            leg.mode = "account";
+            leg.product = "zangit";
+            leg.subject = "dev@zan.dev";
+            leg.deviceFp = helper.DeviceFp();
+            leg.sessionToken = "legacy_plaintext_sess_777";
+            leg.expiresAt = DateTime.UtcNow().ToUnixSeconds() + 7200L;
+            leg.graceSeconds = 7200;
+            leg.lastHeartbeat = DateTime.UtcNow().ToUnixSeconds();
+            leg.salt = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20";
+            string legMac = helper.StateAuth(leg);
+
+            JsonValue legObj = JsonValue.NewObject();
+            legObj["mode"] = leg.mode;
+            legObj["product"] = leg.product;
+            legObj["subject"] = leg.subject;
+            legObj["device_fp"] = leg.deviceFp;
+            legObj["session"] = leg.sessionToken;
+            legObj["expires_at"] = leg.expiresAt;
+            legObj["grace_seconds"] = leg.graceSeconds;
+            legObj["last_seen"] = leg.lastHeartbeat;
+            legObj["salt"] = leg.salt;
+            legObj["auth"] = legMac;
+            File.WriteAllText(stateDir2 + "/license.json", legObj.ToJson());
+
+            LicenseClient migrator = new LicenseClient()
+                .WithKeychain(legacyKc)
+                .WithStateDir(stateDir2);
+            migrator.Server("https://license.zan.test", "ZanSuite");
+            migrator.Product("zangit");
+            LicenseCheckResult rMig = await migrator.Check();
+            string scrubbedDisk = File.ReadAllText(stateDir2 + "/license.json");
+            bool scrubbedOk = scrubbedDisk.IndexOf("legacy_plaintext_sess_777") < 0;
+            bool inVaultOk = legacyKc.TryGet("com.zanlang.commercial.ZanSuite", "zangit:session", "") == "legacy_plaintext_sess_777";
+            Console.WriteLine("legacy_migrate=" + (rMig.ok && scrubbedOk && inVaultOk ? "1" : "0"));
+
+            migrator.Forget();
+            bool forgottenOk = !legacyKc.Has("com.zanlang.commercial.ZanSuite", "zangit:session")
+                && !File.Exists(stateDir2 + "/license.json");
+            Console.WriteLine("forget_clean=" + (forgottenOk ? "1" : "0"));
+
+            CleanDir(stateDir2);
+            CleanDir(vaultDir2);
+            return 0;
+        } finally {
+            CleanDir(stateDir);
+            CleanDir(vaultDir);
+            CleanDir(baseDir);
+        }
+    }
+}
