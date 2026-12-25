@@ -143,7 +143,7 @@ public class LegalCompliance {
                         return cand;
                     }
                 }
-            } catch (Exception) { }
+            } catch (Exception catchEx) { Console.ErrorWriteLine("[LegalCompliance] " + catchEx.Message); }
         }
         return "";
     }
@@ -253,7 +253,7 @@ public class LegalCompliance {
                 this.state = cand;
                 return cand;
             }
-        } catch (Exception) { }
+        } catch (Exception catchEx) { Console.ErrorWriteLine("[LegalCompliance] " + catchEx.Message); }
         return fresh;
     }
 
@@ -358,12 +358,12 @@ public class LegalCompliance {
 
             File.WriteAllText(tmp, o.ToJson());
             if (File.IsReparsePoint(tmp)) {
-                try { File.Delete(tmp); } catch (Exception) { }
+                try { File.Delete(tmp); } catch (Exception catchEx) { Console.ErrorWriteLine("[LegalCompliance] " + catchEx.Message); }
                 return false;
             }
             if (File.Exists(dst)) {
                 if (File.IsReparsePoint(dst)) {
-                    try { File.Delete(tmp); } catch (Exception) { }
+                    try { File.Delete(tmp); } catch (Exception catchEx) { Console.ErrorWriteLine("[LegalCompliance] " + catchEx.Message); }
                     return false;
                 }
                 File.Delete(dst);
@@ -385,7 +385,7 @@ public class LegalCompliance {
             if (File.Exists(dst) && !File.IsReparsePoint(dst)) {
                 File.Delete(dst);
             }
-        } catch (Exception) { }
+        } catch (Exception catchEx) { Console.ErrorWriteLine("[LegalCompliance] " + catchEx.Message); }
     }
 
     // ---- 第三方开源许可汇编与传染性协议门禁 ----

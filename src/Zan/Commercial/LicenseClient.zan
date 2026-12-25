@@ -283,7 +283,7 @@ public class LicenseClient {
         try {
             parsedObj.Set("session", JsonValue.NewStr(""));
             File.WriteAllText(statePath, parsedObj.ToJson());
-        } catch (Exception) { }
+        } catch (Exception catchEx) { Console.ErrorWriteLine("[LicenseClient] " + catchEx.Message); }
     }
 
     public bool TryPersist() {
@@ -333,12 +333,12 @@ public class LicenseClient {
         this.state = new LicenseState();
         try {
             this.ResolveKeychain().Delete(this.KeychainService(), this.KeychainAccount());
-        } catch (Exception) { }
+        } catch (Exception catchEx) { Console.ErrorWriteLine("[LicenseClient] " + catchEx.Message); }
         string p = this.StatePath();
         if (p != null && p.Length > 0 && File.Exists(p)) {
             try {
                 File.Delete(p);
-            } catch (Exception) { }
+            } catch (Exception catchEx) { Console.ErrorWriteLine("[LicenseClient] " + catchEx.Message); }
         }
     }
 
