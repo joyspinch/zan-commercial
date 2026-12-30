@@ -3,7 +3,6 @@ using System.IO;
 using Zan.IO;
 using Zan.Json;
 using Zan.Keychain;
-using Zan.Desktop.Management;
 using Zan.Net.External;
 using Zan.Net.Http.Client;
 using Zan.Net.Sockets;
