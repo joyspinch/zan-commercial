@@ -66,37 +66,36 @@ class Program {
         Console.WriteLine("Unacked after AckAll: " + Convert.ToString(ab.UnackedCount()));
 
         // 4. Zan.Industrial: DeviceCard & DeviceCardRow
-        DeviceCard card = new DeviceCard("FeedPump-01");
-        card.Row("Discharge Pressure", t1);
-        card.Row("Bearing Temp", t2);
-        card.Set(1); // 1 = 运行
-        Console.WriteLine("DeviceCard: title=" + card.title + " rows=" + Convert.ToString(card.RowCount()) + " state=" + DeviceCard.TextOf(card.State.Get()));
+        DeviceCard card = new DeviceCard("FeedPump-01", true);
+        card.AddTag(t1);
+        card.AddTag(t2);
+        Console.WriteLine("DeviceCard: title=" + card.Name + " rows=" + Convert.ToString(card.Tags.Count) + " state=" + (card.Running ? "RUN" : "STOP"));
 
         // 5. Zan.Industrial: Trend & TrendPen
-        Trend trend = new Trend("Pressure Trend", 0, 1000, 10, 60);
-        TrendPen pen1 = trend.Add("PT101 Pen", t1, 0x00FF00);
-        trend.Sample();
-        Console.WriteLine("Trend: penCount=" + Convert.ToString(trend.PenCount()) + " pen1Count=" + Convert.ToString(pen1.Count()));
+        Trend trend = new Trend("Pressure Trend");
+        TrendPen pen1 = trend.AddPen("PT101 Pen", t1, 0x00FF00, 60);
+        trend.SampleAll();
+        Console.WriteLine("Trend: penCount=" + Convert.ToString(trend.Pens.Count) + " pen1Count=" + Convert.ToString(pen1.Count()));
 
-        // 6. Zan.Industrial: NumPad parsing
-        int parsed = NumPad.Parse("123.45", 100);
-        Console.WriteLine("NumPad parse 123.45 @ scale 100: " + Convert.ToString(parsed));
-        int parsedNeg = NumPad.Parse("-50.2", 10);
-        Console.WriteLine("NumPad parse -50.2 @ scale 10: " + Convert.ToString(parsedNeg));
+        // 6. Zan.Industrial: NumPad input
+        NumPad pad = new NumPad("Setpoint");
+        pad.PressKey("1"); pad.PressKey("2"); pad.PressKey("3"); pad.PressKey("."); pad.PressKey("4"); pad.PressKey("5");
+        Console.WriteLine("NumPad buffer: " + pad.Buffer);
+        pad.PressKey("CLR"); pad.PressKey("-"); pad.PressKey("5"); pad.PressKey("0"); pad.PressKey("."); pad.PressKey("2");
+        Console.WriteLine("NumPad neg buffer: " + pad.Buffer);
 
         // 7. Zan.Industrial: Bargraph & Digital & Gauge & Led
         Bargraph bg = new Bargraph("Level", t1);
-        Console.WriteLine("Bargraph kind: " + bg.Kind());
+        Console.WriteLine("Bargraph title: " + bg.Title);
 
         Digital dig = new Digital("Pressure Dig", t1);
-        Console.WriteLine("Digital kind: " + dig.Kind());
+        Console.WriteLine("Digital label: " + dig.Label);
 
         Gauge gauge = new Gauge("Pressure Gauge", t1);
-        Console.WriteLine("Gauge kind: " + gauge.Kind());
+        Console.WriteLine("Gauge title: " + gauge.Title);
 
-        Led led = new Led("Run Led");
-        led.Set(1);
-        Console.WriteLine("Led kind: " + led.Kind() + " state=" + Convert.ToString(led.State.Get()));
+        Led led = new Led("Run Led", 1);
+        Console.WriteLine("Led label: " + led.Label + " state=" + Convert.ToString(led.State));
 
         Console.WriteLine("=== All Commercial & Industrial Tests Passed ===");
     }
